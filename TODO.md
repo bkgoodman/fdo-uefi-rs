@@ -1478,6 +1478,13 @@ implements full voucher chain verification and ProveOVHdr signature checking.
 
 ### Technical Debt
 
+- **Device sends an ErrorMessage (255) only when it rejects
+  `TO2.HelloDeviceAck20`** (2026-11-18, FDO 2.0 Errata 1 A4: an offer with
+  no usable kex, e.g. only ASYMKEX, MUST end TO2 with an Error message;
+  `build_error_message` / `send_error_message`, EMErrorCID = 0 per E4). The
+  base spec says all error conditions send one; every later TO2 failure (and
+  TO1) still just aborts. Not yet seen on QEMU: needs a tamper-proxy run on
+  msg 81 (`start6-negative.sh 81`).
 - Unused warning suppressions needed for FDO message constants
 - Error enum fields not fully utilized
 - Some CborDecoder methods unused (will be used for TO2)

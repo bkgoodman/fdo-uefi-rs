@@ -311,6 +311,9 @@ pub const MSG_TO2_OWNER_SVC_INFO: u8 = 89;
 pub const MSG_TO2_DONE: u8 = 90;
 pub const MSG_TO2_DONE_ACK: u8 = 91;
 
+/// Error code MESSAGE_BODY_ERROR (spec "Error Code Values").
+pub const ERR_MESSAGE_BODY: u16 = 100;
+
 /// FDO Protocol Error
 #[derive(Debug)]
 pub enum FdoError {
@@ -1739,6 +1742,32 @@ pub fn parse_service_info_array(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, F
     Ok(entries)
 }
 
+/// Build an ErrorMessage (type 255):
+/// `[EMErrorCode, EMPrevMsgID, EMErrorStr, EMErrorTs, EMErrorCID]`.
+/// EMErrorTs is null (no trusted clock). EMErrorCID is the uint 0, "no
+/// correlation ID" (FDO 2.0 Errata 1, E4).
+pub fn build_error_message(code: u16, prev_msg: u8, msg: &str) -> Vec<u8> {
+    let mut enc = CborEncoder::new();
+    enc.array(5);
+    enc.uint(code);
+    enc.uint(prev_msg as u16);
+    enc.text(msg);
+    enc.null();
+    enc.uint(0);
+    enc.into_bytes()
+}
+
+/// Tell the Owner that TO2 ends here: POST an ErrorMessage to
+/// `[URLPREFIX]/255` with the session token. Best effort; the response is
+/// ignored, and the caller returns its own error either way.
+#[cfg(target_os = "uefi")]
+fn send_error_message(owner_url: &str, auth_token: Option<&str>, code: u16, prev_msg: u8, msg: &str) {
+    let url = format!("{}/fdo/200/msg/{}", owner_url, MSG_ERROR);
+    if http_post_with_session(&url, &build_error_message(code, prev_msg, msg), MSG_ERROR, auth_token).is_none() {
+        warn!("TO2: could not send ErrorMessage to the Owner");
+    }
+}
+
 /// Build TO2.Done20 message (type 90)
 /// Format: [NonceTO2ProveDv, ReplacementHMac]
 /// ReplacementHMac is null: credential reuse, or this client declining resale
@@ -1819,12 +1848,17 @@ pub fn perform_to2_hello(owner_url: &str, guid: &[u8; 16]) -> Result<(To2HelloDe
         debug!("  CBOR: {:02x?}", &response[..response.len().min(32)]);
     }
     
-    // Parse HelloDeviceAck20
-    let ack = parse_to2_hello_device_ack(&response)?;
+    // Parse HelloDeviceAck20. A rejected ack (including an offer with no
+    // usable key exchange suite, e.g. only ASYMKEX) ends TO2 with an Error
+    // message (FDO 2.0 Errata 1, A4).
+    let ack = parse_to2_hello_device_ack(&response)
+        .and_then(|ack| verify_hash_prev(ack.hash_prev_type, &ack.hash_prev, &hello_probe).map(|_| ack))
+        .map_err(|e| {
+            send_error_message(owner_url, auth_token.as_deref(), ERR_MESSAGE_BODY,
+                MSG_TO2_HELLO_DEVICE_ACK, "TO2.HelloDeviceAck20 rejected");
+            e
+        })?;
     debug!("  Nonce: {:02x?}", ack.nonce_to2_prove_dv);
-
-    // hashPrev must be the hash of the probe we sent
-    verify_hash_prev(ack.hash_prev_type, &ack.hash_prev, &hello_probe)?;
     
     // Return raw response for hash_prev2 computation
     Ok((ack, auth_token, response))
@@ -3436,6 +3470,13 @@ mod tests {
         // Just a tag byte with nothing after
         let result = parse_encrypted_message(&[0xD0]);
         assert!(result.is_err(), "truncated message must fail");
+    }
+
+    #[test]
+    fn error_message_wire_format() {
+        let msg = build_error_message(ERR_MESSAGE_BODY, MSG_TO2_HELLO_DEVICE_ACK, "x");
+        // [100, 81, "x", null, 0]: EMErrorCID is a uint, never null (Errata 1, E4)
+        assert_eq!(msg, [0x85, 0x18, 0x64, 0x18, 0x51, 0x61, b'x', 0xf6, 0x00]);
     }
 
     // FDO 2.0 Errata 1 A4: ASYMKEX is deprecated; the Device MUST NOT select
