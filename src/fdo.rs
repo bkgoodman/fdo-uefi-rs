@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use alloc::vec;
 use alloc::format;
 use log::{info, error, warn, debug};
-use sha2::{Sha256, Digest};
+use sha2::{Sha256, Sha384, Digest};
 use hmac::{Hmac, Mac, digest::KeyInit as HmacKeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, aead::AeadMutInPlace};
 use aes_gcm::aead::generic_array::GenericArray;
@@ -25,6 +25,29 @@ use crate::http_api::{http_post, http_post_with_session, HttpPostResponse};
 use crate::bmo::{BmoSession, process_bmo_message, BmoState};
 #[cfg(target_os = "uefi")]
 use crate::chainload::chainload_image;
+
+/// COSE algorithm and digest size for a Device key whose EC coordinates are
+/// `coord_len` bytes: P-256 -> ES256 (-7, SHA-256), P-384 -> ES384 (-35, SHA-384).
+pub fn device_sig_alg(coord_len: usize) -> Option<(i32, usize)> {
+    match coord_len {
+        32 => Some((-7, 32)),
+        48 => Some((-35, 48)),
+        _ => None,
+    }
+}
+
+/// Digest for a COSE ECDSA signature of the given digest size (32 or 48).
+pub fn sig_digest(size: usize, data: &[u8]) -> Vec<u8> {
+    if size == 48 { Sha384::digest(data).to_vec() } else { Sha256::digest(data).to_vec() }
+}
+
+/// (COSE alg, digest size) of the TPM Device key at `handle` (default ES256).
+#[cfg(target_os = "uefi")]
+fn device_key_alg(handle: u32) -> (i32, usize) {
+    crate::tpm::tpm_read_public(handle)
+        .and_then(|(x, _)| device_sig_alg(x.len()))
+        .unwrap_or((-7, 32))
+}
 
 /// Compute SHA-256 hash of data
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -850,10 +873,11 @@ pub fn build_to1_prove_to_rv(
     
     // Protected header {1: -7} means alg: ES256. Keep the serialised bytes:
     // they must be fed into the Sig_structure verbatim.
+    let (dev_alg, dev_size) = device_key_alg(device_key_handle);
     let mut prot_enc = CborEncoder::new();
     prot_enc.buf.push(0xa1); // map(1)
     prot_enc.buf.push(0x01); // key: 1 (alg)
-    prot_enc.neg_int(-7);    // value: -7 (ES256)
+    prot_enc.neg_int(dev_alg as i8); // ES256 (-7) or ES384 (-35), per Device key
     let prot_bytes = prot_enc.into_bytes();
     enc.bytes(&prot_bytes);
     
@@ -891,10 +915,10 @@ pub fn build_to1_prove_to_rv(
         FDO_PROTOCOL_VERSION,
     );
     let sig_structure = crate::cose::build_sig_structure(&protected, &external_aad, &payload);
-    let sig_hash = sha256(&sig_structure);
+    let sig_hash = sig_digest(dev_size, &sig_structure);
 
-    match crate::tpm::tpm_sign_with_persistent(device_key_handle, &sig_hash) {
-        Some(sig) if sig.len() == 64 => {
+    match crate::tpm::tpm_sign_digest(device_key_handle, &sig_hash) {
+        Some(sig) if sig.len() == 2 * dev_size => {
             debug!("TO1: ProveToRV signed with DAK at 0x{:08x}", device_key_handle);
             enc.bytes(&sig);
         }
@@ -1301,19 +1325,29 @@ fn parse_to2_hello_device_ack_v11(dec: &mut CborDecoder) -> Result<To2HelloDevic
 
 /// Key exchange suite this client uses in FDO 2.0 (its TPM Device key is P-256).
 pub const KEX_SUITE_20: &str = "ECDH256";
+pub const KEX_SUITE_20_P384: &str = "ECDH384";
 
-/// Choose the key exchange suite from the Owner's TO2.HelloDeviceAck20 offer.
-/// This client supports only ECDH256; it fails if the Owner did not offer it
-/// (e.g. an offer of only ASYMKEX2048/ASYMKEX3072, which are deprecated in
-/// FDO 2.0 and which a Device MUST NOT select: FDO 2.0 Errata 1, A4).
+/// Choose the key exchange suite from the Owner's TO2.HelloDeviceAck20 offer:
+/// ECDH256 (preferred) or ECDH384 (P-384, 48-byte random). Fails if neither was offered (e.g. only
+/// ASYMKEX2048/ASYMKEX3072, which are deprecated in FDO 2.0 and which a Device
+/// MUST NOT select: FDO 2.0 Errata 1, A4).
 pub fn select_kex_suite20(offered: &[String]) -> Result<&'static str, FdoError> {
+    // ECDH256 when offered (smaller, faster), else ECDH384.
     if offered.iter().any(|s| s == KEX_SUITE_20) {
         return Ok(KEX_SUITE_20);
     }
+    if offered.iter().any(|s| s == KEX_SUITE_20_P384) {
+        return Ok(KEX_SUITE_20_P384);
+    }
     Err(FdoError::CborError(format!(
-        "Owner offered no supported key exchange suite: {:?} (this client supports {}; ASYMKEX is not used in FDO 2.0)",
-        offered, KEX_SUITE_20
+        "Owner offered no supported key exchange suite: {:?} (this client supports {} and {}; ASYMKEX is not used in FDO 2.0)",
+        offered, KEX_SUITE_20, KEX_SUITE_20_P384
     )))
+}
+
+/// ECDH parameters for a key exchange suite: (P-384 curve?, random length).
+pub fn kex_params(suite: &str) -> (bool, usize) {
+    if suite == KEX_SUITE_20_P384 { (true, 48) } else { (false, 16) }
 }
 
 /// Parse TO2.HelloDeviceAck (type 61 for FDO 1.1, type 81 for FDO 2.0)
@@ -1369,8 +1403,8 @@ pub fn parse_to2_hello_device_ack(data: &[u8]) -> Result<To2HelloDeviceAck, FdoE
     for _ in 0..kex_len {
         offered.push(dec.read_text()?);
     }
-    select_kex_suite20(&offered)?;
-    let kex_suite: i8 = 1; // ECDH256, the only suite this client supports
+    let chosen = select_kex_suite20(&offered)?;
+    let kex_suite: i8 = if chosen == KEX_SUITE_20_P384 { 2 } else { 1 }; // 1 = ECDH256, 2 = ECDH384
     
     // cipher_suites array (element 5) - take first
     let cipher_len = dec.read_array_len()?;
@@ -1462,12 +1496,13 @@ fn build_prove_device_aad() -> Vec<u8> {
     enc.into_bytes()
 }
 
-/// Build protected header for COSE_Sign1 (ES256 = -7)
-fn build_cose_protected_header() -> Vec<u8> {
+/// Build protected header for COSE_Sign1 with the Device key's algorithm
+/// (ES256 = -7 or ES384 = -35)
+fn build_cose_protected_header(alg: i32) -> Vec<u8> {
     let mut prot_enc = CborEncoder::new();
     prot_enc.buf.push(0xa1); // map of 1
     prot_enc.uint(1); // alg key
-    prot_enc.neg_int(-7); // ES256
+    prot_enc.neg_int(alg as i8);
     prot_enc.into_bytes()
 }
 
@@ -1900,7 +1935,9 @@ pub fn perform_to2(
     debug!("TO2: Creating TPM ECDH key for key exchange...");
     
     // Create ECDH key pair using TPM
-    let ecdh_key = tpm::tpm_create_ecdh_key()
+    let kex_suite_str = if ack.kex_suite == 2 { KEX_SUITE_20_P384 } else { KEX_SUITE_20 };
+    let (kex_p384, kex_rand_len) = kex_params(kex_suite_str);
+    let ecdh_key = tpm::tpm_create_ecdh_key_p(kex_p384)
         .ok_or_else(|| FdoError::CryptoError(String::from("Failed to create TPM ECDH key")))?;
     
     debug!("TO2: TPM ECDH key created, handle=0x{:08x}", ecdh_key.handle);
@@ -1910,7 +1947,7 @@ pub fn perform_to2(
     // The device's contribution to the shared secret. Must be unpredictable:
     // it is concatenated into the KDF input as xA.Rand, so a fixed value hands
     // an attacker half of the secret material for free.
-    let random = tpm::tpm_get_random(16)
+    let random = tpm::tpm_get_random(kex_rand_len)
         .ok_or_else(|| FdoError::CryptoError(String::from(
             "TPM GetRandom failed for key exchange randomness")))?;
     
@@ -1926,9 +1963,8 @@ pub fn perform_to2(
     xa_public_key.extend_from_slice(&random);
     debug!("TO2: xA public key: {} bytes (FDO format)", xa_public_key.len());
     
-    // ECDH256: checked against the Owner's offer in parse_to2_hello_device_ack
-    // (select_kex_suite20); our TPM Device key is P-256.
-    let kex_suite_str = KEX_SUITE_20;
+    // kex_suite_str was chosen from the Owner's offer in parse_to2_hello_device_ack
+    // (select_kex_suite20).
     
     // NonceTO2ProveOV is generated by the Device; the Owner must return it
     // in its signed ProveOVHdr20, proving that message is fresh. (The
@@ -1963,7 +1999,8 @@ pub fn perform_to2(
     let payload = build_to2_prove_device_eat(guid, &ack.nonce_to2_prove_dv, &fdo_payload);
     
     // Build the protected header
-    let protected = build_cose_protected_header();
+    let (dev_alg, dev_size) = device_key_alg(device_key_handle);
+    let protected = build_cose_protected_header(dev_alg);
     
     // external_aad: empty for FDO 1.0/1.1-created vouchers, domain tag for FDO 2.0
     let external_aad = if ack.supports_fdo20() {
@@ -1982,19 +2019,17 @@ pub fn perform_to2(
     debug!("  Protected header: {:02x?}", &protected);
     debug!("  Payload: {:02x?}", &payload[..payload.len().min(48)]);
     
-    // Hash the Sig_structure with SHA-256
-    let sig_hash = sha256(&sig_structure);
+    // Hash the Sig_structure with the Device key's hash (SHA-256 / SHA-384)
+    let sig_hash = sig_digest(dev_size, &sig_structure);
     debug!("  Sig_structure hash: {:02x?}", &sig_hash);
     
     // Sign with TPM DAK using the persistent handle from DCTPM.DeviceKeyHandle.
     // Per securing-fdo-in-tpm.bs spec: "The client does not need to know how
     // the keys were created (Primary vs. ordinary, which hierarchy)."
     debug!("TO2: Signing with DAK at persistent handle 0x{:08x} (from DCTPM)", device_key_handle);
-    let signature = tpm::tpm_sign_with_persistent(device_key_handle, &sig_hash)
+    let signature = tpm::tpm_sign_digest(device_key_handle, &sig_hash)
         .ok_or_else(|| FdoError::CryptoError(String::from("TPM signing failed")))?;
-    debug!("  TPM signature: {} bytes", signature.len());
-    debug!("  Signature r: {:02x?}", &signature[..32]);
-    debug!("  Signature s: {:02x?}", &signature[32..64]);
+    debug!("  TPM signature: {} bytes (alg {})", signature.len(), dev_alg);
     
     // Build the final ProveDevice20 message using the same payload bytes we signed
     let prove_device = build_to2_prove_device_from_parts(&protected, &payload, &signature);
@@ -2039,7 +2074,7 @@ pub fn perform_to2(
     // same template = same key), so the recreated key has the same private key
     // as the one whose public key we sent in ProveDevice20.
     debug!("TO2: Recreating ECDH key for shared secret computation...");
-    let ecdh_key2 = tpm::tpm_create_ecdh_key()
+    let ecdh_key2 = tpm::tpm_create_ecdh_key_p(kex_p384)
         .ok_or_else(|| FdoError::CryptoError(String::from("Failed to recreate ECDH key")))?;
     debug!("TO2: ECDH key recreated, handle=0x{:08x}", ecdh_key2.handle);
     
@@ -3487,7 +3522,9 @@ mod tests {
         assert_eq!(select_kex_suite20(&o(&["ECDH384", "ECDH256"])).unwrap(), "ECDH256");
         assert_eq!(select_kex_suite20(&o(&["ECDH256"])).unwrap(), "ECDH256");
         assert!(select_kex_suite20(&o(&["ASYMKEX2048", "ASYMKEX3072"])).is_err());
-        assert!(select_kex_suite20(&o(&["ECDH384", "DHKEXid14"])).is_err());
+        assert_eq!(select_kex_suite20(&o(&["ECDH384", "DHKEXid14"])).unwrap(), "ECDH384");
+        assert_eq!(kex_params("ECDH384"), (true, 48));
+        assert_eq!(kex_params("ECDH256"), (false, 16));
         assert!(select_kex_suite20(&o(&[])).is_err());
     }
 

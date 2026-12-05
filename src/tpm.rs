@@ -29,6 +29,7 @@ const TPM2_ST_SESSIONS: u16 = 0x8002;
 
 /// TPM2 algorithm IDs
 const TPM2_ALG_SHA256: u16 = 0x000B;
+const TPM2_ALG_SHA384: u16 = 0x000C;
 const TPM2_ALG_NULL: u16 = 0x0010;
 const TPM2_ALG_ECC: u16 = 0x0023;
 const TPM2_ALG_ECDH: u16 = 0x0019;
@@ -36,6 +37,7 @@ const TPM2_ALG_ECDSA: u16 = 0x0018;
 
 /// TPM2 ECC curves
 const TPM2_ECC_NIST_P256: u16 = 0x0003;
+const TPM2_ECC_NIST_P384: u16 = 0x0004;
 
 /// Pack u16 big-endian
 fn pack_u16(buf: &mut [u8], val: u16) {
@@ -252,6 +254,11 @@ pub struct TpmEcdhKeyPair {
 
 /// Build TPM2_CreatePrimary command for ECDH key (P-256)
 fn build_create_primary_ecdh_cmd() -> Vec<u8> {
+    build_create_primary_ecdh_cmd_curve(TPM2_ECC_NIST_P256)
+}
+
+/// Build TPM2_CreatePrimary command for an ECDH key on `curve` (P-256 / P-384)
+fn build_create_primary_ecdh_cmd_curve(curve: u16) -> Vec<u8> {
     let mut cmd = Vec::with_capacity(128);
     
     // Header placeholder
@@ -316,8 +323,8 @@ fn build_create_primary_ecdh_cmd() -> Vec<u8> {
     pack_u16(&mut alg, TPM2_ALG_SHA256);
     cmd.extend_from_slice(&alg);
     
-    // curveID = TPM_ECC_NIST_P256
-    pack_u16(&mut alg, TPM2_ECC_NIST_P256);
+    // curveID (P-256 for ECDH256, P-384 for ECDH384)
+    pack_u16(&mut alg, curve);
     cmd.extend_from_slice(&alg);
     
     // kdf.scheme = TPM_ALG_NULL
@@ -587,12 +594,13 @@ fn build_sign_cmd(key_handle: u32, digest: &[u8]) -> Vec<u8> {
     cmd.extend_from_slice(digest);
     
     // inScheme (TPMT_SIG_SCHEME)
-    // Explicit ECDSA with SHA-256 scheme
+    // Explicit ECDSA; hashAlg follows the digest: SHA-256 (P-256 Device key, ES256)
+    // or SHA-384 (P-384 Device key, ES384). A key created with a fixed scheme
+    // rejects any other hash with TPM_RC_SCHEME.
     let mut alg = [0u8; 2];
     pack_u16(&mut alg, TPM2_ALG_ECDSA);
     cmd.extend_from_slice(&alg);
-    // hashAlg = SHA256
-    pack_u16(&mut alg, TPM2_ALG_SHA256);
+    pack_u16(&mut alg, sign_hash_alg(digest.len()));
     cmd.extend_from_slice(&alg);
     
     // validation (TPMT_TK_HASHCHECK) - null ticket
@@ -732,10 +740,15 @@ pub fn tpm_get_random(len: usize) -> Option<Vec<u8>> {
 
 /// Create an ECDH key pair using TPM and return public key
 pub fn tpm_create_ecdh_key() -> Option<TpmEcdhKeyPair> {
+    tpm_create_ecdh_key_p(false)
+}
+
+/// Create a transient ECDH key: P-256 (ECDH256) or, with `p384`, P-384 (ECDH384).
+pub fn tpm_create_ecdh_key_p(p384: bool) -> Option<TpmEcdhKeyPair> {
     let tcg_handle = boot::get_handle_for_protocol::<Tcg>().ok()?;
     let mut tcg = boot::open_protocol_exclusive::<Tcg>(tcg_handle).ok()?;
     
-    let cmd = build_create_primary_ecdh_cmd();
+    let cmd = build_create_primary_ecdh_cmd_curve(if p384 { TPM2_ECC_NIST_P384 } else { TPM2_ECC_NIST_P256 });
     
     debug!("TPM: Creating ECDH key...");
     let response = match tpm_submit_with_retry(&mut tcg, &cmd, 1024) {
@@ -923,60 +936,33 @@ pub fn tpm_read_public(handle: u32) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((x, y))
 }
 
-// P-256 curve order N (for low-S normalization)
-const P256_ORDER: [u8; 32] = [
-    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84,
-    0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
-];
-
-// Half of P-256 curve order (N/2) for low-S check
-const P256_HALF_ORDER: [u8; 32] = [
-    0x7F, 0xFF, 0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00,
-    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    0xDE, 0x73, 0x7D, 0x56, 0xD3, 0x8B, 0xCF, 0x42,
-    0x79, 0xDC, 0xE5, 0x61, 0x7E, 0x31, 0x92, 0xA8,
-];
-
-/// Compare two 32-byte big-endian integers
-fn compare_bytes(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
-    for i in 0..32 {
-        match a[i].cmp(&b[i]) {
-            core::cmp::Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-    core::cmp::Ordering::Equal
+/// TPM hash algorithm for an ECDSA signature over a digest of this length.
+fn sign_hash_alg(digest_len: usize) -> u16 {
+    if digest_len == 48 { TPM2_ALG_SHA384 } else { TPM2_ALG_SHA256 }
 }
 
-/// Subtract b from a (big-endian), result in out. Assumes a >= b.
-fn subtract_bytes(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-    let mut result = [0u8; 32];
-    let mut borrow: u16 = 0;
-    for i in (0..32).rev() {
-        let diff = (a[i] as u16).wrapping_sub(b[i] as u16).wrapping_sub(borrow);
-        result[i] = diff as u8;
-        borrow = if diff > 0xFF { 1 } else { 0 };
-    }
-    result
-}
-
-/// Sign a SHA-256 digest using a persistent TPM signing key.
-/// Per securing-fdo-in-tpm.bs spec, the FDO client SHALL locate the Device key
-/// by reading DCTPM.DeviceKeyHandle and sign using that persistent handle directly.
-/// Returns the signature as concatenated r || s (64 bytes for P-256).
-/// Applies low-S normalization per BIP-0062 / RFC 6979.
+/// Sign a SHA-256 digest using a persistent TPM signing key (ES256, P-256).
 pub fn tpm_sign_with_persistent(persistent_handle: u32, digest: &[u8; 32]) -> Option<Vec<u8>> {
+    tpm_sign_digest(persistent_handle, digest)
+}
+
+/// Sign a digest with a persistent TPM signing key. Per securing-fdo-in-tpm.bs the
+/// FDO client locates the Device key via DCTPM.DeviceKeyHandle and signs with that
+/// persistent handle directly. A 32-byte digest is signed ES256 (P-256, SHA-256) and
+/// returns r || s of 64 bytes; a 48-byte digest is signed ES384 (P-384, SHA-384) and
+/// returns 96 bytes. Low-S normalized.
+pub fn tpm_sign_digest(persistent_handle: u32, digest: &[u8]) -> Option<Vec<u8>> {
+    let size = match digest.len() {
+        32 | 48 => digest.len(),
+        n => {
+            warn!("TPM: unsupported digest length {} for signing", n);
+            return None;
+        }
+    };
     let tcg_handle = boot::get_handle_for_protocol::<Tcg>().ok()?;
     let mut tcg = boot::open_protocol_exclusive::<Tcg>(tcg_handle).ok()?;
-    
-    // Sign directly with the persistent handle — no CreatePrimary needed.
-    // Persistent handles (0x81xxxxxx) are always accessible; they are not
-    // transient contexts and are not flushed by the UEFI resource manager.
     let cmd = build_sign_cmd(persistent_handle, digest);
-    
-    debug!("TPM: Signing with persistent handle 0x{:08x}...", persistent_handle);
+    debug!("TPM: Signing ({}-byte digest) with persistent handle 0x{:08x}...", size, persistent_handle);
     let response = match tpm_submit_with_retry(&mut tcg, &cmd, 512) {
         Ok(r) => r,
         Err(rc) => {
@@ -984,33 +970,9 @@ pub fn tpm_sign_with_persistent(persistent_handle: u32, digest: &[u8; 32]) -> Op
             return None;
         }
     };
-    
     let (r, s) = parse_sign_response(&response)?;
     debug!("TPM: Signature obtained: r={} bytes, s={} bytes", r.len(), s.len());
-    
-    // Pad r and s to 32 bytes each (P-256 signature)
-    let mut r_padded = [0u8; 32];
-    let mut s_padded = [0u8; 32];
-    
-    // Pad r to 32 bytes (left-pad with zeros if needed)
-    let r_start = 32usize.saturating_sub(r.len());
-    r_padded[r_start..].copy_from_slice(&r[r.len().saturating_sub(32)..]);
-    
-    // Pad s to 32 bytes
-    let s_start = 32usize.saturating_sub(s.len());
-    s_padded[s_start..].copy_from_slice(&s[s.len().saturating_sub(32)..]);
-    
-    // Low-S normalization: if s > N/2, replace s with N - s
-    if compare_bytes(&s_padded, &P256_HALF_ORDER) == core::cmp::Ordering::Greater {
-        debug!("TPM: Applying low-S normalization");
-        s_padded = subtract_bytes(&P256_ORDER, &s_padded);
-    }
-    
-    let mut signature = Vec::with_capacity(64);
-    signature.extend_from_slice(&r_padded);
-    signature.extend_from_slice(&s_padded);
-    
-    Some(signature)
+    crate::ecsig::normalize_ecdsa_signature(&r, &s, size)
 }
 
 /// Read data from TPM NV index
@@ -2179,8 +2141,14 @@ fn build_create_primary_hmac_cmd() -> Vec<u8> {
     cmd
 }
 
-/// Compute HMAC using TPM key
+/// Compute HMAC-SHA-256 using TPM key
 pub fn tpm_hmac(key_handle: u32, data: &[u8]) -> Option<Vec<u8>> {
+    tpm_hmac_sized(key_handle, data, 32)
+}
+
+/// Compute HMAC using TPM key; `out_len` 32 = HMAC-SHA-256, 48 = HMAC-SHA-384
+/// (the voucher's HMac type follows the Device key strength chosen at DI).
+pub fn tpm_hmac_sized(key_handle: u32, data: &[u8], out_len: usize) -> Option<Vec<u8>> {
     debug!("TPM: tpm_hmac() handle=0x{:08x}, data_len={}", key_handle, data.len());
     let tcg_handle = match boot::get_handle_for_protocol::<Tcg>() {
         Ok(h) => h,
@@ -2197,7 +2165,10 @@ pub fn tpm_hmac(key_handle: u32, data: &[u8]) -> Option<Vec<u8>> {
         }
     };
     
-    let cmd = build_hmac_cmd(key_handle, data);
+    // For SHA-384 pass TPM_ALG_NULL: the TPM then uses the HMAC key's own scheme
+    // (quick-di creates the DCTPM HMAC key with its hash fixed; an explicit
+    // hashAlg that differs from it is TPM_RC_VALUE).
+    let cmd = build_hmac_cmd_alg(key_handle, data, if out_len == 48 { TPM2_ALG_NULL } else { TPM2_ALG_SHA256 });
     debug!("TPM: HMAC command: {} bytes, first 20: {:02x?}", cmd.len(), &cmd[..cmd.len().min(20)]);
 
     let response = match tpm_submit_with_retry(&mut tcg, &cmd, 256) {
@@ -2214,6 +2185,11 @@ pub fn tpm_hmac(key_handle: u32, data: &[u8]) -> Option<Vec<u8>> {
 
 /// Build TPM2_HMAC command
 fn build_hmac_cmd(key_handle: u32, data: &[u8]) -> Vec<u8> {
+    build_hmac_cmd_alg(key_handle, data, TPM2_ALG_SHA256)
+}
+
+/// Build TPM2_HMAC command with an explicit hash algorithm
+fn build_hmac_cmd_alg(key_handle: u32, data: &[u8], hash_alg: u16) -> Vec<u8> {
     let mut cmd = Vec::with_capacity(data.len() + 64);
     
     // Header
@@ -2241,9 +2217,9 @@ fn build_hmac_cmd(key_handle: u32, data: &[u8]) -> Vec<u8> {
     cmd.extend_from_slice(&size_bytes);
     cmd.extend_from_slice(data);
     
-    // hashAlg = SHA256
+    // hashAlg (SHA-256 or SHA-384)
     let mut alg = [0u8; 2];
-    pack_u16(&mut alg, TPM2_ALG_SHA256);
+    pack_u16(&mut alg, hash_alg);
     cmd.extend_from_slice(&alg);
     
     let cmd_len = cmd.len() as u32;

@@ -28,6 +28,8 @@ pub mod dns;
 pub mod tpm_policy;
 // DCTPM structure helpers (pure; DCMinFirmwareRev)
 pub mod dctpm;
+// ECDSA signature encoding (pure; P-256 / P-384 low-S)
+pub mod ecsig;
 
 // --- Pure + mixed modules (protocol logic, crypto, parsing) ---
 // These compile on both UEFI and native targets.

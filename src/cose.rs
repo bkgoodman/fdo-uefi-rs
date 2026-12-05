@@ -186,22 +186,71 @@ pub fn verify_es256(msg: &[u8], signature: &[u8], point: &[u8]) -> bool {
     vk.verify(msg, &sig).is_ok()
 }
 
-/// Verify a parsed COSE_Sign1 against a P-256 public key point and a domain AAD.
+/// Verify an ES384 signature over `msg` using an uncompressed P-384 point
+/// (`0x04 || X || Y`, 97 bytes). `signature` is r || s, 48 bytes each.
+pub fn verify_es384(msg: &[u8], signature: &[u8], point: &[u8]) -> bool {
+    use p384::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+    use p384::EncodedPoint;
+
+    if signature.len() != 96 {
+        error!("COSE: ES384 signature length {} != 96", signature.len());
+        return false;
+    }
+    let encoded = match EncodedPoint::from_bytes(point) {
+        Ok(p) => p,
+        Err(_) => {
+            error!("COSE: public key is not a valid P-384 point ({} bytes)", point.len());
+            return false;
+        }
+    };
+    let vk = match VerifyingKey::from_encoded_point(&encoded) {
+        Ok(k) => k,
+        Err(_) => {
+            error!("COSE: could not build P-384 verifying key");
+            return false;
+        }
+    };
+    let sig = match Signature::from_slice(signature) {
+        Ok(s) => s,
+        Err(_) => {
+            error!("COSE: malformed ECDSA r||s signature");
+            return false;
+        }
+    };
+    // verify() hashes with SHA-384 internally, per ES384.
+    vk.verify(msg, &sig).is_ok()
+}
+
+/// Verify an ECDSA signature for COSE `alg` (ES256 / ES384). The key must be on the
+/// curve the algorithm requires (65-byte P-256 / 97-byte P-384 point); mixing is refused.
+pub fn verify_ecdsa(alg: i32, msg: &[u8], signature: &[u8], point: &[u8]) -> bool {
+    match (alg, point.len()) {
+        (COSE_ALG_ES256, 65) => verify_es256(msg, signature, point),
+        (COSE_ALG_ES384, 97) => verify_es384(msg, signature, point),
+        _ => {
+            error!("COSE: algorithm {} does not match a {}-byte public key (ES256/P-256, ES384/P-384 supported)", alg, point.len());
+            false
+        }
+    }
+}
+
+/// Verify a parsed COSE_Sign1 against an EC public key point (P-256 or P-384) and a domain AAD.
 pub fn verify_sign1(s1: &CoseSign1, external_aad: &[u8], point: &[u8]) -> bool {
-    if s1.algorithm != COSE_ALG_ES256 {
+    if s1.algorithm != COSE_ALG_ES256 && s1.algorithm != COSE_ALG_ES384 {
         error!(
-            "COSE: unsupported algorithm {} (only ES256 {} is implemented)",
-            s1.algorithm, COSE_ALG_ES256
+            "COSE: unsupported algorithm {} (ES256 {} and ES384 {} are implemented)",
+            s1.algorithm, COSE_ALG_ES256, COSE_ALG_ES384
         );
         return false;
     }
     let sig_structure = build_sig_structure(s1.protected_header, external_aad, s1.payload);
     debug!(
-        "COSE: verifying ES256 over Sig_structure ({} bytes, aad {} bytes)",
+        "COSE: verifying alg {} over Sig_structure ({} bytes, aad {} bytes)",
+        s1.algorithm,
         sig_structure.len(),
         external_aad.len()
     );
-    verify_es256(&sig_structure, s1.signature, point)
+    verify_ecdsa(s1.algorithm, &sig_structure, s1.signature, point)
 }
 
 /// Verify a BMO provisioning COSE_Sign1 envelope (tag 18).

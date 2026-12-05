@@ -65,6 +65,8 @@ const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
 
 /// prime256v1 (secp256r1 / P-256) = 1.2.840.10045.3.1.7
 const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+/// secp384r1 (1.3.132.0.34)
+const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 
 /// ecdsa-with-SHA256 = 1.2.840.10045.4.3.2
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
@@ -688,7 +690,14 @@ fn read_oid<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
 /// inside a subject name, an extension, or a signature, and when the input is
 /// a whole certificate rather than just its SPKI the first such match wins
 /// over the real key.
+/// P-256 only (certificate chains): see [`parse_spki_ec_point`] for P-256 / P-384 keys.
 pub(crate) fn parse_spki_p256_point(spki: &[u8]) -> Option<Vec<u8>> {
+    parse_spki_ec_point(spki).filter(|p| p.len() == 65)
+}
+
+/// Extract the uncompressed EC point from a P-256 or P-384 SubjectPublicKeyInfo
+/// (65 or 97 bytes; curve OID and point size must agree).
+pub(crate) fn parse_spki_ec_point(spki: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 0usize;
     let (_, spki_end) = read_sequence_header(spki, &mut pos)?;
 
@@ -700,10 +709,14 @@ pub(crate) fn parse_spki_p256_point(spki: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let curve_oid = read_oid(spki, &mut pos)?;
-    if curve_oid != OID_PRIME256V1 {
-        error!("x509: SPKI curve is not prime256v1 (P-256); only P-256 is implemented");
+    let point_len = if curve_oid == OID_PRIME256V1 {
+        65
+    } else if curve_oid == OID_SECP384R1 {
+        97
+    } else {
+        error!("x509: SPKI curve is neither prime256v1 (P-256) nor secp384r1 (P-384)");
         return None;
-    }
+    };
     if pos > alg_end {
         return None;
     }
@@ -714,8 +727,8 @@ pub(crate) fn parse_spki_p256_point(spki: &[u8]) -> Option<Vec<u8>> {
     if pos > spki_end {
         return None;
     }
-    if bits.len() != 65 || bits[0] != 0x04 {
-        error!("x509: SPKI key is not a 65-byte uncompressed P-256 point ({} bytes)", bits.len());
+    if bits.len() != point_len || bits[0] != 0x04 {
+        error!("x509: SPKI key is not a {}-byte uncompressed point ({} bytes)", point_len, bits.len());
         return None;
     }
     Some(bits.to_vec())

@@ -116,11 +116,7 @@ pub fn parse_fdo_public_key(data: &[u8]) -> Result<Vec<u8>, VoucherError> {
     let pk_enc = cose::cbor_read_int_value(data, &mut pos)
         .ok_or(VoucherError::UnsupportedKey("bad pkEnc"))?;
 
-    if pk_type == PK_TYPE_SECP384R1 {
-        error!("Voucher: key is SECP384R1; only SECP256R1 (ES256) is implemented");
-        return Err(VoucherError::UnsupportedKey("SECP384R1 not implemented"));
-    }
-    if pk_type != PK_TYPE_SECP256R1 {
+    if pk_type != PK_TYPE_SECP256R1 && pk_type != PK_TYPE_SECP384R1 {
         error!("Voucher: unsupported pkType {} (RSA is not implemented)", pk_type);
         return Err(VoucherError::UnsupportedKey("non-EC pkType"));
     }
@@ -129,9 +125,15 @@ pub fn parse_fdo_public_key(data: &[u8]) -> Result<Vec<u8>, VoucherError> {
         PK_ENC_X509 => {
             let der = cose::cbor_read_bstr(data, &mut pos)
                 .ok_or(VoucherError::UnsupportedKey("pkBody is not a bstr"))?;
-            spki_p256_point(der)
+            let point = spki_p256_point(der)?;
+            // pkType must agree with the curve in the SPKI.
+            if (pk_type == PK_TYPE_SECP384R1) != (point.len() == 97) {
+                return Err(VoucherError::UnsupportedKey("pkType does not match the SPKI curve"));
+            }
+            Ok(point)
         }
-        PK_ENC_COSEKEY => cose_key_p256_point(data, &mut pos),
+        PK_ENC_COSEKEY if pk_type == PK_TYPE_SECP256R1 => cose_key_p256_point(data, &mut pos),
+        PK_ENC_COSEKEY => Err(VoucherError::UnsupportedKey("COSE_Key encoding is implemented for P-256 only")),
         PK_ENC_X5CHAIN => {
             // go-fdo stores pkBody as cbor.RawBytes, so for X5CHAIN the
             // third element of [pkType, pkEnc, pkBody] is a CBOR array of
@@ -168,8 +170,8 @@ pub fn parse_fdo_public_key(data: &[u8]) -> Result<Vec<u8>, VoucherError> {
 /// OIDs and — when handed a whole certificate rather than an SPKI — could
 /// match inside a name, an extension, or the signature instead of the key.
 fn spki_p256_point(der: &[u8]) -> Result<Vec<u8>, VoucherError> {
-    crate::delegate::parse_spki_p256_point(der)
-        .ok_or(VoucherError::UnsupportedKey("not a valid P-256 SubjectPublicKeyInfo"))
+    crate::delegate::parse_spki_ec_point(der)
+        .ok_or(VoucherError::UnsupportedKey("not a valid P-256 / P-384 SubjectPublicKeyInfo"))
 }
 
 /// Extract every certificate DER from an X5CHAIN pkBody, leaf first.
@@ -395,6 +397,16 @@ fn read_hash(data: &[u8], pos: &mut usize) -> Option<(i64, Vec<u8>)> {
 ///
 /// On success the returned point is the key that TO2.ProveOVHdr must verify
 /// against, and the trust anchor for BMO provisioning signatures.
+/// FDO hash (SHA-256 = -16, SHA-384 = -43) of `data`; None for other algorithms.
+pub fn hash_by_alg(alg: i64, data: &[u8]) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha384};
+    match alg {
+        HASH_ALG_SHA256 => Some(Sha256::digest(data).to_vec()),
+        HASH_ALG_SHA384 => Some(Sha384::digest(data).to_vec()),
+        _ => None,
+    }
+}
+
 pub fn verify_voucher(
     ov_header_cbor: &[u8],
     hmac_raw_cbor: &[u8],
@@ -424,12 +436,13 @@ pub fn verify_voucher(
     // device it legitimately owns.
     #[cfg(target_os = "uefi")]
     {
-        let computed = crate::tpm::tpm_hmac(hmac_key_handle, ov_header_cbor)
+        let computed = crate::tpm::tpm_hmac_sized(hmac_key_handle, ov_header_cbor, hmac_value.len())
             .ok_or(VoucherError::HmacUnavailable)?;
         if computed.as_slice() != hmac_value {
             error!("Voucher: OVHeader HMAC MISMATCH — this voucher does not belong to this device");
             error!("  expected (from server): {:02x?}", &hmac_value[..hmac_value.len().min(16)]);
             error!("  computed (TPM):         {:02x?}", &computed[..computed.len().min(16)]);
+            error!("  lengths: expected {} bytes, computed {} bytes, header {} bytes", hmac_value.len(), computed.len(), ov_header_cbor.len());
             return Err(VoucherError::HmacMismatch);
         }
         info!("Voucher: OVHeader HMAC verified against TPM key — header is authentic for this device");
@@ -451,17 +464,14 @@ pub fn verify_voucher(
 
     let aad = cose::domain_aad(cose::AAD_TAG_OV_ENTRY, header.protver);
 
-    // hashHdrInfo = SHA256(GUID || DeviceInfo), identical for every entry.
-    let mut hasher = Sha256::new();
-    hasher.update(header.guid);
-    hasher.update(header.device_info.as_bytes());
-    let header_info_hash = hasher.finalize().to_vec();
-
-    // Entry 0's hashPrevEntry is over OVHeader || HMac, as encoded.
-    let mut hasher = Sha256::new();
-    hasher.update(ov_header_cbor);
-    hasher.update(hmac_raw_cbor);
-    let mut prev_hash = hasher.finalize().to_vec();
+    // hashHdrInfo = H(GUID || DeviceInfo); entry 0's hashPrevEntry = H(OVHeader || HMac)
+    // as encoded. H is SHA-256 or SHA-384, as each entry declares (computed per entry).
+    let mut header_info_input = Vec::with_capacity(16 + header.device_info.len());
+    header_info_input.extend_from_slice(&header.guid);
+    header_info_input.extend_from_slice(header.device_info.as_bytes());
+    let mut prev_input = Vec::with_capacity(ov_header_cbor.len() + hmac_raw_cbor.len());
+    prev_input.extend_from_slice(ov_header_cbor);
+    prev_input.extend_from_slice(hmac_raw_cbor);
 
     let mut prev_key = header.mfg_key_point;
 
@@ -481,17 +491,10 @@ pub fn verify_voucher(
 
         let payload = parse_ov_entry_payload(s1.payload).ok_or(VoucherError::EntryParse(i))?;
 
-        if payload.hash_prev_alg != HASH_ALG_SHA256 || payload.hash_hdr_alg != HASH_ALG_SHA256 {
-            let bad = if payload.hash_prev_alg != HASH_ALG_SHA256 {
-                payload.hash_prev_alg
-            } else {
-                payload.hash_hdr_alg
-            };
-            if bad == HASH_ALG_SHA384 {
-                error!("Voucher: entry {} uses SHA-384; only SHA-256 is implemented", i);
-            }
-            return Err(VoucherError::UnsupportedHash(bad));
-        }
+        let header_info_hash = hash_by_alg(payload.hash_hdr_alg, &header_info_input)
+            .ok_or(VoucherError::UnsupportedHash(payload.hash_hdr_alg))?;
+        let prev_hash = hash_by_alg(payload.hash_prev_alg, &prev_input)
+            .ok_or(VoucherError::UnsupportedHash(payload.hash_prev_alg))?;
 
         // Binds the entry to this specific header (GUID + DeviceInfo), so an
         // entry cannot be lifted from another device's voucher.
@@ -511,9 +514,7 @@ pub fn verify_voucher(
 
         // Advance the chain.
         prev_key = payload.pub_key_point;
-        let mut hasher = Sha256::new();
-        hasher.update(entry_bytes);
-        prev_hash = hasher.finalize().to_vec();
+        prev_input = entry_bytes.clone();
     }
 
     info!(
