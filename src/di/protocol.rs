@@ -27,7 +27,7 @@ use uefi::Status;
 use crate::http_api::{http_post_with_session, HttpPostResponse};
 #[cfg(target_os = "uefi")]
 use crate::tpm;
-use super::mfginfo::{DeviceMfgInfo, KEY_TYPE_SECP256R1};
+use super::mfginfo::{DeviceMfgInfo, KEY_TYPE_SECP256R1, KEY_TYPE_SECP384R1};
 
 /// DI protocol message types (FDO 2.0)
 const MSG_TYPE_DI_APP_START: u8 = 10;
@@ -51,7 +51,8 @@ const FDO_NV_INDEX_DCTPM: u32 = 0x01D10001;
 /// Run the Device Initialization protocol
 /// If `cli_url` is Some, use that as the DI server URL (from -di flag).
 /// Otherwise, try well-known DNS names.
-pub fn run_di_protocol(cli_url: Option<&str>) -> Status {
+/// `p384`: create a P-384 Device key (ES384) and an HMAC-SHA-384 key instead of P-256 / HMAC-SHA-256.
+pub fn run_di_protocol(cli_url: Option<&str>, p384: bool) -> Status {
     info!("===========================================");
     info!("  FDO Device Initialization (DI) Protocol");
     info!("===========================================");
@@ -75,8 +76,8 @@ pub fn run_di_protocol(cli_url: Option<&str>) -> Status {
     };
     
     // 2. Create device key (DAK) in TPM and persist it in the same session
-    info!("Creating and persisting device key in TPM...");
-    let (dak_handle, public_x, public_y) = match tpm::tpm_create_and_persist_signing_key(FDO_DAK_HANDLE) {
+    info!("Creating and persisting device key in TPM ({})...", if p384 { "P-384" } else { "P-256" });
+    let (dak_handle, public_x, public_y) = match tpm::tpm_create_and_persist_signing_key(FDO_DAK_HANDLE, p384) {
         Some(key) => {
             info!("DAK created and persisted: handle=0x{:08x}", key.handle);
             (key.handle, key.public_x, key.public_y)
@@ -94,7 +95,7 @@ pub fn run_di_protocol(cli_url: Option<&str>) -> Status {
     info!("Generating CSR...");
     let serial_number = get_device_serial();
     let model = get_device_model();
-    let csr_der = match generate_csr(&serial_number, &public_x, &public_y, dak_handle) {
+    let csr_der = match generate_csr(&serial_number, &public_x, &public_y, dak_handle, p384) {
         Some(csr) => {
             info!("CSR generated: {} bytes", csr.len());
             csr
@@ -107,7 +108,8 @@ pub fn run_di_protocol(cli_url: Option<&str>) -> Status {
     };
     
     // 5. Build DeviceMfgInfo
-    let device_mfg_info = DeviceMfgInfo::new(serial_number.clone(), model.clone(), csr_der);
+    let device_mfg_info = DeviceMfgInfo::with_key_type(serial_number.clone(), model.clone(), csr_der,
+        if p384 { KEY_TYPE_SECP384R1 } else { KEY_TYPE_SECP256R1 });
     let mfg_info_cbor = device_mfg_info.to_cbor();
     info!("DeviceMfgInfo: {} bytes", mfg_info_cbor.len());
     
@@ -149,7 +151,7 @@ pub fn run_di_protocol(cli_url: Option<&str>) -> Status {
     // TCG2 protocol is closed, so CreatePrimary + HMAC + EvictControl must share one session.
     // CRITICAL: Use raw_cbor (exact bytes from server) so HMAC matches
     info!("Computing HMAC over OVHeader ({} bytes)...", ov_header.raw_cbor.len());
-    let (hmac_handle, hmac_value) = match tpm::tpm_create_hmac_and_persist(&ov_header.raw_cbor, FDO_HMAC_HANDLE) {
+    let (hmac_handle, hmac_value) = match tpm::tpm_create_hmac_and_persist(&ov_header.raw_cbor, FDO_HMAC_HANDLE, p384) {
         Some((handle, hmac)) => {
             info!("HMAC key created, HMAC computed, and key persisted: handle=0x{:08x}, {} bytes", handle, hmac.len());
             (handle, hmac)
@@ -282,8 +284,8 @@ fn build_di_set_hmac(hmac: &[u8]) -> Vec<u8> {
     // Hash = [hashType, hashValue]
     buf.push(0x82);  // array(2)
     
-    // hashType: 5 for HMAC-SHA256 (per FDO spec: SHA256=-16, SHA384=-43, HMAC-SHA256=5, HMAC-SHA384=6)
-    buf.push(0x05);  // uint(5)
+    // hashType (per FDO spec: SHA256=-16, SHA384=-43, HMAC-SHA256=5, HMAC-SHA384=6), from the HMAC size
+    buf.push(if hmac.len() == 48 { 0x06 } else { 0x05 });
     
     // hashValue as bstr
     let len = hmac.len();
@@ -836,15 +838,17 @@ fn build_dctpm(ov_header: &OVHeader, dak_handle: u32, hmac_handle: u32) -> Vec<u
 /// Generate CSR (Certificate Signing Request) using TPM for signing
 /// Returns DER-encoded PKCS#10 CSR
 #[cfg(target_os = "uefi")]
-fn generate_csr(subject_cn: &str, public_x: &[u8], public_y: &[u8], sign_handle: u32) -> Option<Vec<u8>> {
+fn generate_csr(subject_cn: &str, public_x: &[u8], public_y: &[u8], sign_handle: u32, p384: bool) -> Option<Vec<u8>> {
     // Build CertificationRequestInfo (to-be-signed)
     let tbs = build_csr_tbs(subject_cn, public_x, public_y);
     
-    // Hash TBS with SHA-256
-    let tbs_hash = sha256(&tbs);
-    
-    // Sign with TPM using ECDSA
-    let signature = tpm::tpm_sign_ecdsa(sign_handle, &tbs_hash)?;
+    // Sign with TPM using ECDSA: SHA-256 for P-256, SHA-384 for P-384 (ecdsa-with-SHA384)
+    let signature = if p384 {
+        use sha2::{Digest, Sha384};
+        tpm::tpm_sign_digest(sign_handle, Sha384::digest(&tbs).as_slice())?
+    } else {
+        tpm::tpm_sign_ecdsa(sign_handle, &sha256(&tbs))?
+    };
     
     // Assemble complete CSR
     Some(assemble_csr_der(&tbs, &signature))
@@ -928,22 +932,31 @@ fn build_x509_name_cn(cn: &str) -> Vec<u8> {
     buf
 }
 
-/// Build SubjectPublicKeyInfo for EC P-256 key
+/// Build SubjectPublicKeyInfo for an EC P-256 or (48-byte coordinates) P-384 key
 fn build_ec_spki(x: &[u8], y: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(128);
     
     // SubjectPublicKeyInfo ::= SEQUENCE
     buf.push(0x30); // SEQUENCE
     
-    // AlgorithmIdentifier for EC P-256
+    // AlgorithmIdentifier
     // SEQUENCE { algorithm = ecPublicKey (1.2.840.10045.2.1), parameters = secp256r1 (1.2.840.10045.3.1.7) }
-    let alg_id: [u8; 21] = [
+    const ALG_ID_P256: [u8; 21] = [
         0x30, 0x13,             // SEQUENCE (19 bytes)
         0x06, 0x07,             // OID (7 bytes)
         0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,  // 1.2.840.10045.2.1 (ecPublicKey)
         0x06, 0x08,             // OID (8 bytes)
         0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,  // 1.2.840.10045.3.1.7 (secp256r1)
     ];
+    // SEQUENCE { algorithm = ecPublicKey, parameters = secp384r1 (1.3.132.0.34) }
+    const ALG_ID_P384: [u8; 18] = [
+        0x30, 0x10,             // SEQUENCE (16 bytes)
+        0x06, 0x07,             // OID (7 bytes)
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,  // 1.2.840.10045.2.1 (ecPublicKey)
+        0x06, 0x05,             // OID (5 bytes)
+        0x2b, 0x81, 0x04, 0x00, 0x22,  // 1.3.132.0.34 (secp384r1)
+    ];
+    let alg_id: &[u8] = if x.len() == 48 { &ALG_ID_P384 } else { &ALG_ID_P256 };
     
     // subjectPublicKey BIT STRING containing uncompressed point (04 || x || y)
     let point_len = 1 + x.len() + y.len(); // 04 + x + y
@@ -980,11 +993,12 @@ fn assemble_csr_der(tbs: &[u8], signature: &[u8]) -> Vec<u8> {
     // certificationRequestInfo
     buf.extend_from_slice(tbs);
     
-    // signatureAlgorithm (ecdsa-with-SHA256 = 1.2.840.10045.4.3.2)
+    // signatureAlgorithm: ecdsa-with-SHA256 (1.2.840.10045.4.3.2) for a 64-byte r||s,
+    // ecdsa-with-SHA384 (1.2.840.10045.4.3.3) for a 96-byte (P-384) r||s
     let sig_alg: [u8; 12] = [
         0x30, 0x0a,             // SEQUENCE (10 bytes)
         0x06, 0x08,             // OID (8 bytes)
-        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,  // 1.2.840.10045.4.3.2
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, if signature.len() == 96 { 0x03 } else { 0x02 },
     ];
     buf.extend_from_slice(&sig_alg);
     
@@ -1092,5 +1106,69 @@ mod tests {
         let mut old = vec![0x81, 0x58, ovh.len() as u8];
         old.extend_from_slice(&ovh);
         assert!(parse_di_set_credentials(&old).is_none());
+    }
+
+    /// DER TLV: (tag, header length, content length) at `pos`
+    fn der_tlv(d: &[u8], pos: usize) -> (u8, usize, usize) {
+        match d[pos + 1] {
+            n if n < 0x80 => (d[pos], 2, n as usize),
+            0x81 => (d[pos], 3, d[pos + 2] as usize),
+            0x82 => (d[pos], 4, ((d[pos + 2] as usize) << 8) | d[pos + 3] as usize),
+            _ => panic!("unsupported DER length"),
+        }
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn test_ec_spki_curve_oid() {
+        let p256 = build_ec_spki(&[0x11; 32], &[0x22; 32]);
+        let p384 = build_ec_spki(&[0x11; 48], &[0x22; 48]);
+        let secp256r1 = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        let secp384r1 = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+        assert!(contains(&p256, &secp256r1) && !contains(&p256, &secp384r1));
+        assert!(contains(&p384, &secp384r1) && !contains(&p384, &secp256r1));
+        for spki in [&p256, &p384] {
+            let (tag, hl, len) = der_tlv(spki, 0);
+            assert_eq!((tag, hl + len), (0x30, spki.len()));
+        }
+        // uncompressed point 04 || x || y = 97 bytes for P-384
+        assert!(contains(&p384, &[0x03, 98, 0x00, 0x04, 0x11]));
+    }
+
+    #[test]
+    fn test_csr_der_p384_structure() {
+        let tbs = build_csr_tbs("SN-K800", &[0x11; 48], &[0x22; 48]);
+        let mut sig = [0x7f_u8; 96];
+        sig[0] = 0x80; // r needs a 0x00 sign pad
+        let csr = assemble_csr_der(&tbs, &sig);
+        let (tag, hl, len) = der_tlv(&csr, 0);
+        assert_eq!((tag, hl + len), (0x30, csr.len()));
+        // CertificationRequestInfo, then signatureAlgorithm = ecdsa-with-SHA384, then BIT STRING
+        let (t1, h1, l1) = der_tlv(&csr, hl);
+        assert_eq!(t1, 0x30);
+        assert_eq!(&csr[hl..hl + h1 + l1], tbs.as_slice());
+        let alg = hl + h1 + l1;
+        assert_eq!(&csr[alg..alg + 12], &[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
+        let (t3, h3, l3) = der_tlv(&csr, alg + 12);
+        assert_eq!((t3, alg + 12 + h3 + l3), (0x03, csr.len()));
+        // ECDSA-Sig-Value SEQUENCE { r (49 bytes with pad), s (48 bytes) }
+        let seq = alg + 12 + h3 + 1;
+        let (t4, h4, l4) = der_tlv(&csr, seq);
+        assert_eq!((t4, l4), (0x30, (2 + 49) + (2 + 48)));
+        assert_eq!(&csr[seq + h4..seq + h4 + 3], &[0x02, 49, 0x00]);
+
+        // P-256 keeps ecdsa-with-SHA256
+        let csr256 = assemble_csr_der(&build_csr_tbs("SN", &[0x11; 32], &[0x22; 32]), &[0x11; 64]);
+        assert!(contains(&csr256, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
+    }
+
+    #[test]
+    fn test_di_set_hmac_hash_type() {
+        // [[hashType, bstr]]: 5 = HMAC-SHA256 (32 bytes), 6 = HMAC-SHA384 (48 bytes)
+        assert_eq!(&build_di_set_hmac(&[0xaa; 32])[..5], &[0x81, 0x82, 0x05, 0x58, 32]);
+        assert_eq!(&build_di_set_hmac(&[0xaa; 48])[..5], &[0x81, 0x82, 0x06, 0x58, 48]);
     }
 }

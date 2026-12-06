@@ -65,7 +65,7 @@ pub fn check_and_deliver() -> DeliveryResult {
                           attempt, DI_MAX_ATTEMPTS, DI_RETRY_DELAY_MS / 1000);
                     uefi::boot::stall(core::time::Duration::from_millis(DI_RETRY_DELAY_MS));
                 }
-                match crate::di::run_di_protocol(None) {
+                match crate::di::run_di_protocol(None, false) {
                     uefi::Status::SUCCESS => {
                         info!("DI completed — credentials now in TPM.");
                         info!("Continuing to firmware delivery check...");

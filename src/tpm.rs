@@ -1805,12 +1805,12 @@ pub struct TpmSigningKey {
     pub public_y: Vec<u8>,
 }
 
-/// Create an ECDSA signing key (P-256) in TPM and persist it.
+/// Create an ECDSA signing key (P-256, or P-384 with `p384`) in TPM and persist it.
 /// Creates the key and runs EvictControl in the SAME TCG2 session so the
 /// transient handle isn't flushed by the UEFI resource manager.
 /// If a stale key exists at persistent_handle, it is evicted first.
-pub fn tpm_create_and_persist_signing_key(persistent_handle: u32) -> Option<TpmSigningKey> {
-    debug!("TPM: tpm_create_and_persist_signing_key(0x{:08x})", persistent_handle);
+pub fn tpm_create_and_persist_signing_key(persistent_handle: u32, p384: bool) -> Option<TpmSigningKey> {
+    debug!("TPM: tpm_create_and_persist_signing_key(0x{:08x}, p384={})", persistent_handle, p384);
     let tcg_handle = match boot::get_handle_for_protocol::<Tcg>() {
         Ok(h) => { debug!("TPM: got TCG handle"); h }
         Err(e) => { error!("TPM: get_handle_for_protocol failed: {:?}", e); return None; }
@@ -1833,7 +1833,7 @@ pub fn tpm_create_and_persist_signing_key(persistent_handle: u32) -> Option<TpmS
     }
     
     // Step 1: CreatePrimary signing key
-    let cmd = build_create_primary_signing_cmd();
+    let cmd = build_create_primary_signing_cmd(p384);
     
     debug!("TPM: Creating signing key ({} byte cmd)...", cmd.len());
     let response = match tpm_submit_with_retry(&mut tcg, &cmd, 1024) {
@@ -1874,8 +1874,10 @@ pub fn tpm_create_and_persist_signing_key(persistent_handle: u32) -> Option<TpmS
     })
 }
 
-/// Build TPM2_CreatePrimary command for ECDSA signing key (P-256)
-fn build_create_primary_signing_cmd() -> Vec<u8> {
+/// Build TPM2_CreatePrimary command for an ECDSA signing key: P-256 + SHA-256 scheme, or with
+/// `p384` P-384 + SHA-384 scheme (nameAlg stays SHA-256, so the Table 12 authPolicy is unchanged;
+/// same template as go-fdo tpm.ecKeyTemplate).
+fn build_create_primary_signing_cmd(p384: bool) -> Vec<u8> {
     let mut cmd = Vec::with_capacity(128);
     
     // Header placeholder
@@ -1936,12 +1938,12 @@ fn build_create_primary_signing_cmd() -> Vec<u8> {
     pack_u16(&mut alg, TPM2_ALG_ECDSA);
     cmd.extend_from_slice(&alg);
     
-    // scheme.details.ecdsa.hashAlg = TPM_ALG_SHA256
-    pack_u16(&mut alg, TPM2_ALG_SHA256);
+    // scheme.details.ecdsa.hashAlg = SHA-256 (P-256) / SHA-384 (P-384)
+    pack_u16(&mut alg, if p384 { TPM2_ALG_SHA384 } else { TPM2_ALG_SHA256 });
     cmd.extend_from_slice(&alg);
     
-    // curveID = TPM_ECC_NIST_P256
-    pack_u16(&mut alg, TPM2_ECC_NIST_P256);
+    // curveID = NIST P-256 / P-384
+    pack_u16(&mut alg, if p384 { TPM2_ECC_NIST_P384 } else { TPM2_ECC_NIST_P256 });
     cmd.extend_from_slice(&alg);
     
     // kdf.scheme = TPM_ALG_NULL
@@ -1973,7 +1975,8 @@ fn build_create_primary_signing_cmd() -> Vec<u8> {
 /// All done in a single TCG2 session because the UEFI firmware's
 /// resource manager flushes transient handles when the protocol is closed.
 /// If a stale key exists at persistent_handle, it is evicted first.
-pub fn tpm_create_hmac_and_persist(data: &[u8], persistent_handle: u32) -> Option<(u32, Vec<u8>)> {
+/// With `sha384` the key's scheme is HMAC-SHA-384 (48-byte HMAC, P-384 Device keys).
+pub fn tpm_create_hmac_and_persist(data: &[u8], persistent_handle: u32, sha384: bool) -> Option<(u32, Vec<u8>)> {
     debug!("TPM: tpm_create_hmac_and_persist() data_len={}, persist=0x{:08x}", data.len(), persistent_handle);
     let tcg_handle = boot::get_handle_for_protocol::<Tcg>().ok()?;
     let mut tcg = boot::open_protocol_exclusive::<Tcg>(tcg_handle).ok()?;
@@ -1991,7 +1994,7 @@ pub fn tpm_create_hmac_and_persist(data: &[u8], persistent_handle: u32) -> Optio
     }
     
     // Step 1: CreatePrimary HMAC key
-    let cmd = build_create_primary_hmac_cmd();
+    let cmd = build_create_primary_hmac_cmd(sha384);
     
     debug!("TPM: Creating HMAC key...");
     let response = match tpm_submit_with_retry(&mut tcg, &cmd, 512) {
@@ -2010,7 +2013,7 @@ pub fn tpm_create_hmac_and_persist(data: &[u8], persistent_handle: u32) -> Optio
     debug!("TPM: HMAC key created: transient=0x{:08x}", hmac_handle);
     
     // Step 2: Compute HMAC using the key (same TCG2 session — handle is still valid)
-    let hmac_cmd = build_hmac_cmd(hmac_handle, data);
+    let hmac_cmd = build_hmac_cmd_alg(hmac_handle, data, if sha384 { TPM2_ALG_SHA384 } else { TPM2_ALG_SHA256 });
     debug!("TPM: HMAC command: {} bytes, header+auth: {:02x?}", hmac_cmd.len(), &hmac_cmd[..hmac_cmd.len().min(30)]);
     
     let hmac_response = match tpm_submit_with_retry(&mut tcg, &hmac_cmd, 256) {
@@ -2059,8 +2062,8 @@ pub fn tpm_create_hmac_and_persist(data: &[u8], persistent_handle: u32) -> Optio
     Some((persistent_handle, hmac_value))
 }
 
-/// Build TPM2_CreatePrimary command for HMAC key
-fn build_create_primary_hmac_cmd() -> Vec<u8> {
+/// Build TPM2_CreatePrimary command for HMAC key (HMAC-SHA-256, or HMAC-SHA-384 with `sha384`)
+fn build_create_primary_hmac_cmd(sha384: bool) -> Vec<u8> {
     let mut cmd = Vec::with_capacity(128);
     
     // Header placeholder
@@ -2118,8 +2121,8 @@ fn build_create_primary_hmac_cmd() -> Vec<u8> {
     pack_u16(&mut alg, TPM2_ALG_HMAC_ALG);
     cmd.extend_from_slice(&alg);
     
-    // hashAlg = SHA256
-    pack_u16(&mut alg, TPM2_ALG_SHA256);
+    // hashAlg = SHA-256 / SHA-384
+    pack_u16(&mut alg, if sha384 { TPM2_ALG_SHA384 } else { TPM2_ALG_SHA256 });
     cmd.extend_from_slice(&alg);
     
     // unique (empty)

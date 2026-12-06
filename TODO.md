@@ -1269,7 +1269,7 @@ tampering and not by having a proxy in the path.
   binding); validity dates deliberately not enforced. See the Security Audit
   section at the top of this file.
 - [x] SHA-384 / P-384 vouchers and P-384 Device keys (ES384, HMAC-SHA-384, ECDH384) — 2026-12-06: QEMU positive (local go-fdo P-384 owner + DAP orchestrator BMO install) and negative (start6-negative-p384.sh: tampered OVNextEntry and ProveOVHdr rejected). Real hardware 2026-12-06: K800 (Intel PTT) P-384 DAK + HMAC-SHA-384 (DI from Linux, quick-di -key-type ec384), TO2 with P-384 Owner, ECDH384, hello-world BMO chainloaded: PASS.
-- [ ] fdo.efi's own DI (`-di`) still creates only a P-256 Device key + HMAC-SHA-256 (di/mfginfo.rs KEY_TYPE_SECP256R1): add a P-384 option (e.g. `-di-key p384`) so hardware can be DI'd to P-384 from the EFI shell.
+- [x] 2026-12-06 fdo.efi DI P-384: `-di-p384` (P-384 DAK, ecdsa-with-SHA384 CSR, HMAC-SHA-384 key, DISetHMAC type 6). go-fdo DI then issues an X5CHAIN P-384 Manufacturer key, so X5CHAIN/delegate certificate parsing now accepts ecdsa-with-SHA384 + P-384 keys (unit tests: P-384 chain positive, forged issuer, tampered TBS, ES384-under-P-256 refused). Verified: QEMU swtpm (pe2 ~/bkgvm/test-di-p384-qemu.sh) and K800 Intel PTT: DI P-384 -> TO2 ECDH384, HMAC + voucher + Owner verified, hello BMO chainloaded.
 - [ ] Re-run the full BMO path (`start4.sh`) — the verified runs above deliberately
   omit BMO to keep the cycle short, so the 109 MB UKI transfer has not been re-tested
   since these changes. `start4.sh` also currently references

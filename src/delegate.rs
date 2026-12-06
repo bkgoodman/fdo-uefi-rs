@@ -70,6 +70,8 @@ const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
 
 /// ecdsa-with-SHA256 = 1.2.840.10045.4.3.2
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+/// ecdsa-with-SHA384 = 1.2.840.10045.4.3.3
+const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
 
 /// Maximum number of certificates accepted in a delegate chain.
 ///
@@ -88,9 +90,12 @@ pub struct ParsedCert<'a> {
     /// Raw TBS (to-be-signed) section, including its SEQUENCE wrapper.
     /// This is what gets hashed and signature-checked.
     pub tbs_raw: &'a [u8],
-    /// P-256 uncompressed public key point (65 bytes: 04 || X || Y)
+    /// Uncompressed public key point: 65 bytes (P-256) or 97 bytes (P-384), 04 || X || Y
     pub public_key_point: Vec<u8>,
-    /// Signature bytes (r || s, 64 bytes for ES256)
+    /// COSE algorithm of the certificate's signature: ES256 (ecdsa-with-SHA256) or
+    /// ES384 (ecdsa-with-SHA384). The issuer's key must be on the matching curve.
+    pub sig_alg: i32,
+    /// Signature bytes (r || s: 64 bytes for ES256, 96 for ES384)
     pub signature_rs: Vec<u8>,
     /// PERM.1 — OIDPermitRedirect (required for TO0/TO1)
     pub has_permit_redirect: bool,
@@ -185,8 +190,8 @@ pub fn verify_delegate_chain(
     let root_idx = parsed.len() - 1;
 
     // Step 1: verify root cert was signed by Owner key
-    // verify_es256 hashes its input with SHA-256 internally, so pass raw TBS.
-    if !cose::verify_es256(parsed[root_idx].tbs_raw, &parsed[root_idx].signature_rs, owner_key_point) {
+    // verify_ecdsa hashes its input (SHA-256 / SHA-384 per the algorithm), so pass raw TBS.
+    if !cose::verify_ecdsa(parsed[root_idx].sig_alg, parsed[root_idx].tbs_raw, &parsed[root_idx].signature_rs, owner_key_point) {
         error!("delegate: root certificate (idx {}) NOT signed by Owner key", root_idx);
         return None;
     }
@@ -220,7 +225,7 @@ pub fn verify_delegate_chain(
                 }
             }
 
-            if !cose::verify_es256(parsed[i].tbs_raw, &parsed[i].signature_rs, &issuer.public_key_point) {
+            if !cose::verify_ecdsa(parsed[i].sig_alg, parsed[i].tbs_raw, &parsed[i].signature_rs, &issuer.public_key_point) {
                 error!("delegate: certificate {} NOT signed by certificate {}", i, i + 1);
                 return None;
             }
@@ -305,7 +310,7 @@ pub(crate) fn verify_x5chain_internal(cert_ders: &[&[u8]]) -> Option<Vec<u8>> {
                 return None;
             }
         }
-        if !cose::verify_es256(parsed[i].tbs_raw, &parsed[i].signature_rs, &issuer.public_key_point) {
+        if !cose::verify_ecdsa(parsed[i].sig_alg, parsed[i].tbs_raw, &parsed[i].signature_rs, &issuer.public_key_point) {
             error!("x5chain: certificate {} NOT signed by certificate {}", i, i + 1);
             return None;
         }
@@ -339,19 +344,22 @@ fn parse_x509_cert(der: &[u8]) -> Option<ParsedCert<'_>> {
     let tbs_raw = der.get(tbs_start..tbs_end)?;
     pos = tbs_end; // skip past TBS content
 
-    // signatureAlgorithm (AlgorithmIdentifier SEQUENCE). We verify every
-    // certificate as ES256, so the certificate must actually say ES256 —
-    // otherwise the declared algorithm and the one we apply disagree.
+    // signatureAlgorithm (AlgorithmIdentifier SEQUENCE). The certificate is
+    // verified with exactly the algorithm it declares: ES256 or ES384.
     let outer_sig_alg = read_alg_identifier_oid(der, &mut pos)?;
-    if outer_sig_alg != OID_ECDSA_WITH_SHA256 {
-        error!("x509: signatureAlgorithm is not ecdsa-with-SHA256; only ES256 is implemented");
+    let (sig_alg, scalar_len) = if outer_sig_alg == OID_ECDSA_WITH_SHA256 {
+        (cose::COSE_ALG_ES256, 32)
+    } else if outer_sig_alg == OID_ECDSA_WITH_SHA384 {
+        (cose::COSE_ALG_ES384, 48)
+    } else {
+        error!("x509: signatureAlgorithm is neither ecdsa-with-SHA256 nor ecdsa-with-SHA384");
         return None;
-    }
+    };
 
     // signatureValue (BIT STRING)
     let sig_raw = read_bit_string(der, &mut pos)?;
     // For ECDSA, this is a DER-encoded SEQUENCE { INTEGER r, INTEGER s }
-    let signature_rs = ecdsa_der_to_rs(sig_raw)?;
+    let signature_rs = ecdsa_der_to_rs(sig_raw, scalar_len)?;
 
     // Now parse inside TBS to extract the public key and extensions
     let mut tbs_pos = tbs_start;
@@ -394,7 +402,7 @@ fn parse_x509_cert(der: &[u8]) -> Option<ParsedCert<'_>> {
     let spki_start = tbs_pos;
     let (_, spki_end) = read_sequence_header(der, &mut tbs_pos)?;
     let spki_data = der.get(spki_start..spki_end)?;
-    let public_key_point = parse_spki_p256_point(spki_data)?;
+    let public_key_point = parse_spki_ec_point(spki_data)?;
     tbs_pos = spki_end;
 
     // Extensions — look for [3] (tag 0xA3)
@@ -458,6 +466,7 @@ fn parse_x509_cert(der: &[u8]) -> Option<ParsedCert<'_>> {
     Some(ParsedCert {
         tbs_raw,
         public_key_point,
+        sig_alg,
         signature_rs,
         has_permit_redirect: eku.redirect,
         has_permit_provision: eku.provision,
@@ -738,7 +747,7 @@ pub(crate) fn parse_spki_ec_point(spki: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Input:  SEQUENCE { INTEGER r, INTEGER s }
 /// Output: r[32] || s[32]  (zero-padded, no leading-zero trimming)
-fn ecdsa_der_to_rs(der_sig: &[u8]) -> Option<Vec<u8>> {
+fn ecdsa_der_to_rs(der_sig: &[u8], scalar_len: usize) -> Option<Vec<u8>> {
     let mut pos = 0usize;
     // SEQUENCE
     let tag = *der_sig.get(pos)?;
@@ -754,10 +763,10 @@ fn ecdsa_der_to_rs(der_sig: &[u8]) -> Option<Vec<u8>> {
     // INTEGER s
     let s_bytes = read_der_integer(der_sig, &mut pos)?;
 
-    // Pad/trim to 32 bytes each
-    let mut rs = alloc::vec![0u8; 64];
-    copy_integer_to_fixed(&r_bytes, &mut rs[0..32]);
-    copy_integer_to_fixed(&s_bytes, &mut rs[32..64]);
+    // Pad/trim to scalar_len bytes each (32 for P-256, 48 for P-384)
+    let mut rs = alloc::vec![0u8; 2 * scalar_len];
+    copy_integer_to_fixed(&r_bytes, &mut rs[..scalar_len]);
+    copy_integer_to_fixed(&s_bytes, &mut rs[scalar_len..]);
     Some(rs)
 }
 
@@ -921,21 +930,49 @@ fn build_test_cert_full(
     basic_constraints: Option<Option<usize>>,
 ) -> Vec<u8> {
     use p256::ecdsa::{signature::Signer, Signature};
+    build_test_cert_signed(subject_pk_point, eku_oids, basic_constraints, false, |tbs| {
+        let sig: Signature = issuer_sk.sign(tbs);
+        sig.to_bytes().to_vec()
+    })
+}
 
+/// P-384 issuer: ecdsa-with-SHA384 certificate signed with `issuer_sk`.
+#[cfg(test)]
+pub(crate) fn build_test_cert_p384(
+    issuer_sk: &p384::ecdsa::SigningKey,
+    subject_pk_point: &[u8],
+    eku_oids: &[&[u8]],
+    basic_constraints: Option<Option<usize>>,
+) -> Vec<u8> {
+    use p384::ecdsa::{signature::Signer, Signature};
+    build_test_cert_signed(subject_pk_point, eku_oids, basic_constraints, true, |tbs| {
+        let sig: Signature = issuer_sk.sign(tbs);
+        sig.to_bytes().to_vec()
+    })
+}
+
+/// `sig384`: declare ecdsa-with-SHA384 (else -SHA256); `sign` returns r || s over the TBS.
+#[cfg(test)]
+fn build_test_cert_signed(
+    subject_pk_point: &[u8],
+    eku_oids: &[&[u8]],
+    basic_constraints: Option<Option<usize>>,
+    sig384: bool,
+    sign: impl Fn(&[u8]) -> Vec<u8>,
+) -> Vec<u8> {
     // Build TBS certificate
-    let tbs = build_test_tbs(subject_pk_point, eku_oids, basic_constraints);
+    let tbs = build_test_tbs(subject_pk_point, eku_oids, basic_constraints, sig384);
 
     // Sign TBS with issuer key
-    let sig: Signature = issuer_sk.sign(&tbs);
-    let sig_der = ecdsa_rs_to_der(sig.to_bytes().as_slice());
+    let sig_der = ecdsa_rs_to_der(&sign(&tbs));
 
     // Certificate = SEQUENCE { tbs, signatureAlgorithm, signatureValue }
     let mut cert = Vec::new();
 
-    // signatureAlgorithm = ecdsaWithSHA256 (1.2.840.10045.4.3.2)
+    // signatureAlgorithm = ecdsaWithSHA256 (1.2.840.10045.4.3.2) / ecdsaWithSHA384 (...4.3.3)
     let sig_alg = &[
         0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
-        0x3d, 0x04, 0x03, 0x02,
+        0x3d, 0x04, 0x03, if sig384 { 0x03 } else { 0x02 },
     ];
 
     // signatureValue BIT STRING
@@ -961,6 +998,7 @@ fn build_test_tbs(
     subject_pk_point: &[u8],
     eku_oids: &[&[u8]],
     basic_constraints: Option<Option<usize>>,
+    sig384: bool,
 ) -> Vec<u8> {
     let mut tbs_inner = Vec::new();
 
@@ -970,10 +1008,10 @@ fn build_test_tbs(
     // serialNumber INTEGER 1
     tbs_inner.extend_from_slice(&[0x02, 0x01, 0x01]);
 
-    // signature algorithm (ecdsaWithSHA256)
+    // signature algorithm (ecdsaWithSHA256 / ecdsaWithSHA384)
     tbs_inner.extend_from_slice(&[
         0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
-        0x3d, 0x04, 0x03, 0x02,
+        0x3d, 0x04, 0x03, if sig384 { 0x03 } else { 0x02 },
     ]);
 
     // issuer: CN=test
@@ -996,12 +1034,15 @@ fn build_test_tbs(
 
     // subjectPublicKeyInfo for P-256
     let mut spki = Vec::new();
-    // algorithm: ecPublicKey + prime256v1
-    let spki_alg = &[
-        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
-        0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
-        0xce, 0x3d, 0x03, 0x01, 0x07,
-    ];
+    // algorithm: ecPublicKey + prime256v1, or secp384r1 for a 97-byte point
+    let spki_alg: &[u8] = if subject_pk_point.len() == 97 {
+        &[0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+          0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]
+    } else {
+        &[0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+          0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+          0xce, 0x3d, 0x03, 0x01, 0x07]
+    };
     spki.extend_from_slice(spki_alg);
     // BIT STRING containing the uncompressed point
     spki.push(0x03); // BIT STRING
@@ -1133,8 +1174,9 @@ fn ecdsa_rs_to_der(rs: &[u8]) -> Vec<u8> {
         out
     }
 
-    let r = der_integer(&rs[..32]);
-    let s = der_integer(&rs[32..]);
+    let half = rs.len() / 2;
+    let r = der_integer(&rs[..half]);
+    let s = der_integer(&rs[half..]);
     let mut seq = Vec::new();
     seq.push(0x30); // SEQUENCE
     seq.push((r.len() + s.len()) as u8);
@@ -1689,6 +1731,63 @@ mod tests {
         let _ = leaf_sk;
     }
 
+    fn p384_keypair(seed: u8) -> (p384::ecdsa::SigningKey, Vec<u8>) {
+        let mut b = [seed; 48];
+        b[0] = 0x01;
+        let sk = p384::ecdsa::SigningKey::from_bytes(&b.into()).unwrap();
+        let point = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        (sk, point)
+    }
+
+    /// P-384 X5CHAIN (e.g. the go-fdo Manufacturer key for a P-384 Device key):
+    /// ecdsa-with-SHA384 certificates with P-384 keys verify; tampering, a wrong
+    /// issuer and curve/algorithm mixing are refused.
+    #[test]
+    fn test_x5chain_internal_p384() {
+        let (root_sk, root_point) = p384_keypair(0x21);
+        let (_, leaf_point) = p384_keypair(0x42);
+        let (attacker_sk, _) = p384_keypair(0x63);
+
+        let root_cert = build_test_cert_p384(&root_sk, &root_point, &[], Some(None));
+        let leaf_cert = build_test_cert_p384(&root_sk, &leaf_point, &[], None);
+        let parsed = parse_x509_cert(&leaf_cert).expect("P-384 cert must parse");
+        assert_eq!((parsed.sig_alg, parsed.signature_rs.len(), parsed.public_key_point.len()),
+            (cose::COSE_ALG_ES384, 96, 97));
+
+        let ok = verify_x5chain_internal(&[leaf_cert.as_slice(), root_cert.as_slice()])
+            .expect("a correctly linked P-384 chain must verify");
+        assert_eq!(ok, leaf_point);
+
+        let forged = build_test_cert_p384(&attacker_sk, &leaf_point, &[], None);
+        assert!(verify_x5chain_internal(&[forged.as_slice(), root_cert.as_slice()]).is_none(),
+            "a P-384 leaf not signed by its issuer must be refused");
+
+        let mut tampered = leaf_cert.clone();
+        let at = tampered.windows(4).position(|w| w == [0x74, 0x65, 0x73, 0x74]).unwrap(); // "test" in a Name
+        tampered[at] ^= 0x01;
+        assert!(verify_x5chain_internal(&[tampered.as_slice(), root_cert.as_slice()]).is_none(),
+            "a modified P-384 TBS must be refused");
+
+        // ES384 signature claimed by a P-256 issuer: algorithm and curve disagree
+        let (p256_sk, p256_point) = gen_test_keypair();
+        let p256_root = build_test_ca_cert(&p256_sk, &p256_point, &[], None);
+        assert!(verify_x5chain_internal(&[leaf_cert.as_slice(), p256_root.as_slice()]).is_none(),
+            "an ES384 certificate under a P-256 issuer must be refused");
+    }
+
+    /// A P-384 delegate chain rooted in a P-384 Owner key verifies (and a P-256 Owner key does not).
+    #[test]
+    fn test_delegate_chain_p384_owner() {
+        let (owner_sk, owner_point) = p384_keypair(0x31);
+        let (_, delegate_point) = p384_keypair(0x52);
+        let cert = build_test_cert_p384(&owner_sk, &delegate_point, &[OID_PERMIT_PROVISION], None);
+        let r = verify_delegate_chain(&[cert.as_slice()], &owner_point).expect("P-384 delegate must verify");
+        assert_eq!(r.leaf_key_point, delegate_point);
+        assert!(r.has_provision);
+        let (_, other_owner) = gen_test_keypair();
+        assert!(verify_delegate_chain(&[cert.as_slice()], &other_owner).is_none());
+    }
+
     /// M5: the public key must come from a structurally parsed SPKI with the
     /// right algorithm OIDs, not from a byte-pattern scan.
     #[test]
@@ -1884,7 +1983,7 @@ mod tests {
             0x02, 0x01, 0x01, // INTEGER 1
             0x02, 0x01, 0x02, // INTEGER 2
         ];
-        let rs = ecdsa_der_to_rs(der).expect("should parse");
+        let rs = ecdsa_der_to_rs(der, 32).expect("should parse");
         assert_eq!(rs.len(), 64);
         assert_eq!(rs[31], 1);
         assert_eq!(rs[63], 2);

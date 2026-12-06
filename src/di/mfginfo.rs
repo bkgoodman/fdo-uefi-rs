@@ -41,8 +41,13 @@ pub struct DeviceMfgInfo {
 impl DeviceMfgInfo {
     /// Create new DeviceMfgInfo with P-256 key type
     pub fn new(serial_number: String, model: String, csr_der: Vec<u8>) -> Self {
+        Self::with_key_type(serial_number, model, csr_der, KEY_TYPE_SECP256R1)
+    }
+
+    /// Create new DeviceMfgInfo for the given Device key type (SECP256R1 / SECP384R1)
+    pub fn with_key_type(serial_number: String, model: String, csr_der: Vec<u8>, key_type: u8) -> Self {
         DeviceMfgInfo {
-            key_type: KEY_TYPE_SECP256R1,
+            key_type,
             key_encoding: KEY_ENCODING_X5CHAIN,
             csr_der,
             serial_number,
@@ -148,5 +153,14 @@ mod tests {
         assert!(!cbor.is_empty());
         // Should start with bstr header
         assert!(cbor[0] >= 0x40 && cbor[0] < 0x60 || cbor[0] == 0x58 || cbor[0] == 0x59);
+    }
+
+    #[test]
+    fn test_device_mfg_info_key_type() {
+        let p256 = DeviceMfgInfo::new(String::from("SN"), String::from("M"), vec![0x30]).encode_array();
+        let p384 = DeviceMfgInfo::with_key_type(String::from("SN"), String::from("M"), vec![0x30], KEY_TYPE_SECP384R1).encode_array();
+        // [0] KeyType follows the array(5) header
+        assert_eq!(&p256[..2], &[0x85, KEY_TYPE_SECP256R1]);
+        assert_eq!(&p384[..2], &[0x85, KEY_TYPE_SECP384R1]);
     }
 }

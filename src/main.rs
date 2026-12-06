@@ -97,6 +97,7 @@ struct FdoOptions {
     /// Needed when re-provisioning against a different server, since the
     /// existing GUID has no voucher in the new server's database.
     force_di: bool,
+    di_p384: bool,
     /// Pin the chainload LoadImage source (buffer vs ESP file)
     load_mode: fdo_uefi::chainload::LoadMode,
     /// Enable the pre-StartImage network teardown (diagnostic; off by default)
@@ -129,6 +130,7 @@ fn parse_args() -> FdoOptions {
         watchdog_test: None,
         chainload_file: None,
         force_di: false,
+        di_p384: false,
         load_mode: fdo_uefi::chainload::LoadMode::Buffer,
         teardown: false,
         verbose: false,
@@ -231,6 +233,11 @@ fn parse_args() -> FdoOptions {
                 opts.force_di = true;
                 i += 1;
             }
+            "-di-p384" => {
+                debug!("CLI: DI will create a P-384 Device key (ES384) + HMAC-SHA-384 key");
+                opts.di_p384 = true;
+                i += 1;
+            }
             "-chainload" => {
                 if i + 1 < tokens.len() {
                     let path = String::from(tokens[i + 1]);
@@ -247,6 +254,7 @@ fn parse_args() -> FdoOptions {
                 info!("Usage: fdo-uefi.efi [options]");
                 info!("  -di <url>   DI (manufacturing) server URL");
                 info!("              e.g. -di http://192.168.1.100:8080");
+                info!("  -di-p384    DI creates a P-384 Device key (ES384) + HMAC-SHA-384 key");
                 info!("  -rv <url>   RV/Owner server URL (TO1/TO2 override)");
                 info!("              e.g. -rv http://fdo-server.local:8080");
                 info!("  -watchdog [s] Arm watchdog for [s] seconds (default 30) and exit");
@@ -488,7 +496,7 @@ fn main() -> Status {
                                   attempt, DI_MAX_ATTEMPTS, DI_RETRY_DELAY_MS / 1000);
                             boot::stall(core::time::Duration::from_millis(DI_RETRY_DELAY_MS));
                         }
-                        match fdo_uefi::di::run_di_protocol(opts.di_url.as_deref()) {
+                        match fdo_uefi::di::run_di_protocol(opts.di_url.as_deref(), opts.di_p384) {
                             Status::SUCCESS => {
                                 info!("Device Initialization completed successfully.");
                                 info!("Reboot required to proceed with onboarding.");

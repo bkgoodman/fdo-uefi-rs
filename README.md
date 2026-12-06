@@ -236,6 +236,7 @@ Usage: fdo-uefi.efi [options]
   -di <url>          DI (manufacturing) server URL
   -rv <url>          RV/Owner server URL (TO1/TO2 override)
   -force-di          Run DI even if TPM already holds credentials
+  -di-p384           DI creates a P-384 Device key (ES384) + HMAC-SHA-384 key
   -load-mode <m>     Chainload source: buffer|file (default buffer)
   -teardown          Disconnect NICs before StartImage (diagnostic)
   -v                 Verbose: per-round transport logging (off by default)
@@ -249,6 +250,7 @@ Usage: fdo-uefi.efi [options]
 | `-di <url>` | Explicit DI (manufacturing) server. Overrides DNS discovery. |
 | `-rv <url>` | Explicit RV/Owner server for TO1/TO2. Overrides the URL stored in the TPM credential. |
 | `-force-di` | Ignore any existing TPM credential and re-provision from scratch. |
+| `-di-p384` | DI creates a P-384 Device key (ECDSA P-384, ES384) and an HMAC-SHA-384 key instead of P-256 / HMAC-SHA-256. TO2 then negotiates ECDH384. e.g. `fdo-uefi.efi -force-di -di-p384 -di http://server:8080` |
 | `-load-mode <m>` | Pin the chainload `LoadImage` source. Applies to all chainload sites. |
 | `-teardown` | Disconnect NICs before `StartImage`. Diagnostic; off by default. |
 | `-v` / `-verbose` | Re-enable the per-round transport logging suppressed by default. |
