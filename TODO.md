@@ -1268,7 +1268,7 @@ tampering and not by having a proxy in the path.
   hardened 2026-09-29 (BasicConstraints, pathLen, length cap, algorithm
   binding); validity dates deliberately not enforced. See the Security Audit
   section at the top of this file.
-- [ ] SHA-384 / P-384 vouchers are refused, not supported.
+- [x] SHA-384 / P-384 vouchers and P-384 Device keys (ES384, HMAC-SHA-384, ECDH384) — 2026-12-06: QEMU positive (local go-fdo P-384 owner + DAP orchestrator BMO install) and negative (start6-negative-p384.sh: tampered OVNextEntry and ProveOVHdr rejected). Not yet run on real hardware (K800).
 - [ ] Re-run the full BMO path (`start4.sh`) — the verified runs above deliberately
   omit BMO to keep the cycle short, so the 109 MB UKI transfer has not been re-tested
   since these changes. `start4.sh` also currently references

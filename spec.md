@@ -190,7 +190,7 @@ grep -i error /tmp/fdo-test3/server.log
 ## Known Limitations
 
 1. **HTTP only** - No TLS support yet
-2. **ECDH256 only** - P-384 not implemented
+2. **ECDH256 / ECDH384** - P-256 and P-384 Device keys (ES256/ES384); delegate certificate chains P-256 only
 3. **No credential replacement** - Reuse mode only
 4. **Single image** - One BMO payload per onboard
 
