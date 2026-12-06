@@ -1268,7 +1268,8 @@ tampering and not by having a proxy in the path.
   hardened 2026-09-29 (BasicConstraints, pathLen, length cap, algorithm
   binding); validity dates deliberately not enforced. See the Security Audit
   section at the top of this file.
-- [x] SHA-384 / P-384 vouchers and P-384 Device keys (ES384, HMAC-SHA-384, ECDH384) — 2026-12-06: QEMU positive (local go-fdo P-384 owner + DAP orchestrator BMO install) and negative (start6-negative-p384.sh: tampered OVNextEntry and ProveOVHdr rejected). Not yet run on real hardware (K800).
+- [x] SHA-384 / P-384 vouchers and P-384 Device keys (ES384, HMAC-SHA-384, ECDH384) — 2026-12-06: QEMU positive (local go-fdo P-384 owner + DAP orchestrator BMO install) and negative (start6-negative-p384.sh: tampered OVNextEntry and ProveOVHdr rejected). Real hardware 2026-12-06: K800 (Intel PTT) P-384 DAK + HMAC-SHA-384 (DI from Linux, quick-di -key-type ec384), TO2 with P-384 Owner, ECDH384, hello-world BMO chainloaded: PASS.
+- [ ] fdo.efi's own DI (`-di`) still creates only a P-256 Device key + HMAC-SHA-256 (di/mfginfo.rs KEY_TYPE_SECP256R1): add a P-384 option (e.g. `-di-key p384`) so hardware can be DI'd to P-384 from the EFI shell.
 - [ ] Re-run the full BMO path (`start4.sh`) — the verified runs above deliberately
   omit BMO to keep the cycle short, so the 109 MB UKI transfer has not been re-tested
   since these changes. `start4.sh` also currently references
